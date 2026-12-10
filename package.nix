@@ -97,7 +97,7 @@ stdenv.mkDerivation {
     url = "https://cheatengine.org/download/CheatEngineLinux${
       lib.replaceStrings [ "." ] [ "" ] version
     }.zip";
-    hash = "sha256-M2dqvTt5/vo/YudxLlUpry/Rp0eQ8ITjlQWSrJ6WEME=";
+    hash = "sha256-Vcri6FMgDB9j5G8LSpaBc/ji8QUtWMqx/P/i/AgKM+4=";
   };
 
   nativeBuildInputs = [

@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Rebuild the current version daily. Without this, main is only built on
+    # push/PR, so an in-place upstream file replacement (hash drift for the
+    # same version) can stay green and undetected for weeks.
+    - cron: '23 13 * * *'
 
 jobs:
   build:
