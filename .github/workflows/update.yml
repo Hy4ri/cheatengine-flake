@@ -14,7 +14,7 @@ jobs:
       actions: write
       issues: write
     outputs:
-      fail_reason: ${{ steps.build_verify.outputs.fail_reason || steps.check.outputs.fail_reason }}
+      fail_reason: ${{ steps.staleness.outputs.fail_reason || steps.build_verify.outputs.fail_reason || steps.check.outputs.fail_reason }}
     steps:
       - uses: actions/checkout@v4
 
@@ -69,6 +69,36 @@ jobs:
             echo "update_needed=false" >> $GITHUB_OUTPUT
           fi
 
+      # Detect a silent gap in scheduled runs (GitHub can delay or drop cron
+      # runs). Compares against the previous successful scheduled run of this
+      # workflow; over 48h ago means at least one daily run was missed. The
+      # 48h threshold tolerates GitHub's observed schedule slippage (~33h).
+      - name: Check for missed scheduled runs
+        id: staleness
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          PREVIOUS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/runs?event=schedule&status=success&per_page=5" --jq '.workflow_runs[0].created_at // empty' || true)
+          if [ -z "$PREVIOUS" ]; then
+            echo "::warning::No previous successful scheduled run found; skipping missed-run check."
+            echo "fail_reason=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_EPOCH=$(date -u -d "$PREVIOUS" +%s)
+          NOW_EPOCH=$(date -u +%s)
+          GAP_HOURS=$(( (NOW_EPOCH - PREV_EPOCH) / 3600 ))
+          echo "Previous successful scheduled run: $PREVIOUS (${GAP_HOURS}h ago)"
+          echo "fail_reason=" >> "$GITHUB_OUTPUT"
+          if [ "$GAP_HOURS" -gt 48 ]; then
+            REASON="Scheduled update runs were silent for ${GAP_HOURS}h (previous success: $PREVIOUS, limit: 48h). GitHub may have dropped or delayed cron runs."
+            echo "fail_reason=$REASON" | tr '\n\r' '  ' >> "$GITHUB_OUTPUT"
+            echo "$REASON" >&2
+            exit 1
+          fi
+
       - name: Update version
         if: steps.check.outputs.update_needed == 'true'
         run: |
@@ -79,15 +109,22 @@ jobs:
         if: steps.check.outputs.update_needed == 'true'
         run: nix flake update
 
+      # Verify whenever the version check succeeded, not only after a version
+      # bump. On up-to-date days this rebuilds the current version, so an
+      # in-place upstream replacement (hash drift, same version) fails loudly
+      # instead of staying green until some unrelated push triggers CI.
+      # pipefail is required: run steps use `bash -e` without it, which would
+      # mask a nix build failure behind tee's exit status.
       - name: Verify Builds
         id: build_verify
-        if: steps.check.outputs.update_needed == 'true'
+        if: steps.check.outcome == 'success'
         continue-on-error: true
         run: |
+          set -o pipefail
           BUILD_LOG="$(mktemp)"
-          echo "Building cheatengine package to verify update..."
+          echo "Building cheatengine package to verify..."
           if ! nix build .#cheatengine --no-link 2>&1 | tee "$BUILD_LOG"; then
-            ERR_MSG="Package build failed after version update. Log snippet: $(tail -n 20 "$BUILD_LOG")"
+            ERR_MSG="Package build failed (version update or hash drift on current version). Log snippet: $(tail -n 20 "$BUILD_LOG")"
             echo "fail_reason=$ERR_MSG" | tr '\n\r' '  ' >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -106,7 +143,7 @@ jobs:
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
 
       - name: Close resolved failure issues
-        if: steps.check.outcome == 'success' && (steps.build_verify.outcome == 'success' || steps.check.outputs.update_needed != 'true')
+        if: steps.check.outcome == 'success' && steps.build_verify.outcome == 'success' && steps.staleness.outcome != 'failure'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,9 +166,9 @@ jobs:
             gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "The Update Cheat Engine workflow succeeded again — closing automatically." || echo "::warning::Failed to close issue #$n"
           done
 
-      # continue-on-error above would let the job pass; fail the run when check or build failed.
+      # continue-on-error above would let the job pass; fail the run when check, build, or staleness failed.
       - name: Fail the run
-        if: steps.check.outcome == 'failure' || steps.build_verify.outcome == 'failure'
+        if: steps.check.outcome == 'failure' || steps.build_verify.outcome == 'failure' || steps.staleness.outcome == 'failure'
         run: exit 1
 
   report-failure:
